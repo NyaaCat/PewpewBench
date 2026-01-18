@@ -18,11 +18,12 @@ start the server once to generate `plugins/PewpewBench/config.yml`.
 - `mode`: `single` or `multiworld`
 - `worlds`: list of world names in multiworld mode
 - `place-villages`: place villages before benchmarking
-- `village-preload-radius`: chunk pregen radius before placing each village
-- `chunk-gen-per-tick`: chunks generated per tick during pregen
-- `chunk-gen-log`: enable pregen logging
+- `hostiles-per-player`: multiworld hostile count per player slot
+- `hostile-spawn-radius`: multiworld hostile spawn radius around villages
+- `post-village-delay-ticks`: delay after placing villages before spawning entities
+- `teleport-delay-ticks`: delay between teleporting players for chunk loading
 
 ## Notes
 - In multiworld mode, the plugin writes `plugins/PewpewBench/multiworld-ready.txt`
-  only after villages are placed and initial villagers are spawned.
+  after world setup so bots can join before player distribution.
 - Runtime stats are logged every ~5 seconds with MSPT, villager, and hostile counts.

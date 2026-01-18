@@ -8,14 +8,12 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Random;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Level;
@@ -37,12 +35,14 @@ import org.bukkit.entity.Player;
 import org.bukkit.entity.Villager;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
+import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
+import org.bukkit.scheduler.BukkitRunnable;
 import org.bukkit.scheduler.BukkitTask;
 
 public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
@@ -67,21 +67,22 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
     private final AtomicBoolean started = new AtomicBoolean();
     private final List<PlayerSlot> slots = new ArrayList<>();
     private final Map<UUID, PlayerSlot> slotByPlayer = new HashMap<>();
-    private final Deque<ChunkRequest> chunkQueue = new ArrayDeque<>();
-    private final Map<UUID, Set<Long>> queuedChunks = new HashMap<>();
     private final List<PendingSlot> pendingSlots = new ArrayList<>();
+    private final Deque<PlayerSlot> teleportQueue = new ArrayDeque<>();
     private BukkitTask multiworldInitTask;
-    private BukkitTask chunkGenTask;
+    private BukkitTask teleportTask;
+    private BukkitTask villagePlaceTask;
     private boolean multiworldReady;
+    private boolean playersDistributed;
     private boolean villagesPlaced;
+    private boolean distributionStarted;
     private boolean villageSetupStarted;
     private boolean cellsReady;
     private int nextSlotIndex;
     private int nextVillageIndex;
     private int villagerBootstrapIndex;
-    private int chunkGenTotal;
-    private int chunkGenProcessed;
-    private String chunkGenLabel;
+    private int teleportTotal;
+    private int teleportProcessed;
     private boolean dayPhase = true;
     private boolean summaryWritten;
     private boolean benchCompleted;
@@ -105,8 +106,7 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
                 return;
             }
             configureWorld(this.world);
-            prepareSingleworldChunks();
-            startChunkGeneration("singleworld-cells", this::finishSingleworldSetup);
+            prepareSingleworld();
         }
         getServer().getScheduler().runTaskTimer(this, this::tickBench, 1L, 1L);
         getLogger().info("Bench plugin ready; waiting for players to join.");
@@ -142,19 +142,32 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
 
     private void handleMultiworldJoin(final Player player) {
         final PlayerSlot slot = assignSlot(player);
-        if (slot != null && this.config.teleportOnJoin) {
-            player.teleport(slot.playerSpot);
-            player.setGameMode(GameMode.SURVIVAL);
-            player.setCollidable(false);
-            applyResistance(player, this.config.invulnerablePlayers);
+        if (slot != null) {
+            preparePlayer(player);
         }
-        maybeStartRun();
+        maybeStartDistribution();
     }
 
     @EventHandler
     public void onPlayerQuit(final PlayerQuitEvent event) {
-        this.cellByPlayer.remove(event.getPlayer().getUniqueId());
-        this.slotByPlayer.remove(event.getPlayer().getUniqueId());
+        final UUID playerId = event.getPlayer().getUniqueId();
+        this.cellByPlayer.remove(playerId);
+        final PlayerSlot slot = this.slotByPlayer.remove(playerId);
+        if (slot != null) {
+            slot.clearAssignedPlayer(playerId);
+        }
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onEntityDamage(final EntityDamageEvent event) {
+        final Entity entity = event.getEntity();
+        if (entity instanceof Player && this.config.invulnerablePlayers) {
+            event.setCancelled(true);
+            return;
+        }
+        if (entity instanceof Villager && this.config.invulnerableVillagers) {
+            event.setCancelled(true);
+        }
     }
 
     private void configureWorld(final World targetWorld) {
@@ -167,144 +180,42 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
         targetWorld.setTime(1000L);
     }
 
-    private void resetChunkQueue() {
-        this.chunkQueue.clear();
-        this.queuedChunks.clear();
+    private void preparePlayer(final Player player) {
+        player.setGameMode(GameMode.SURVIVAL);
+        player.setCollidable(false);
+        applyResistance(player, this.config.invulnerablePlayers);
     }
 
-    private void enqueueChunk(final World targetWorld, final int chunkX, final int chunkZ) {
-        final Set<Long> seen = this.queuedChunks.computeIfAbsent(targetWorld.getUID(), key -> new HashSet<>());
-        final long packed = (((long) chunkX) << 32) ^ (chunkZ & 0xffffffffL);
-        if (seen.add(packed)) {
-            this.chunkQueue.addLast(new ChunkRequest(targetWorld, chunkX, chunkZ));
-        }
+    private void loadPlayerAreaChunks(final World targetWorld, final int blockX, final int blockZ) {
+        final int chunkX = blockX >> 4;
+        final int chunkZ = blockZ >> 4;
+        targetWorld.getChunkAt(chunkX, chunkZ);
+        targetWorld.getChunkAt(chunkX + 1, chunkZ);
+        targetWorld.getChunkAt(chunkX, chunkZ + 1);
+        targetWorld.getChunkAt(chunkX + 1, chunkZ + 1);
     }
 
-    private void enqueueChunksAround(
-        final World targetWorld,
-        final int centerBlockX,
-        final int centerBlockZ,
-        final int radiusBlocks
-    ) {
-        enqueueChunks(
-            targetWorld,
-            centerBlockX - radiusBlocks,
-            centerBlockX + radiusBlocks,
-            centerBlockZ - radiusBlocks,
-            centerBlockZ + radiusBlocks
-        );
-    }
-
-    private void enqueueChunks(
-        final World targetWorld,
-        final int minBlockX,
-        final int maxBlockX,
-        final int minBlockZ,
-        final int maxBlockZ
-    ) {
-        final int minChunkX = Math.min(minBlockX, maxBlockX) >> 4;
-        final int maxChunkX = Math.max(minBlockX, maxBlockX) >> 4;
-        final int minChunkZ = Math.min(minBlockZ, maxBlockZ) >> 4;
-        final int maxChunkZ = Math.max(minBlockZ, maxBlockZ) >> 4;
-        for (int chunkX = minChunkX; chunkX <= maxChunkX; chunkX++) {
-            for (int chunkZ = minChunkZ; chunkZ <= maxChunkZ; chunkZ++) {
-                enqueueChunk(targetWorld, chunkX, chunkZ);
-            }
-        }
-    }
-
-    private void startChunkGeneration(final String label, final Runnable onComplete) {
-        if (this.chunkQueue.isEmpty()) {
-            onComplete.run();
-            return;
-        }
-        if (this.chunkGenTask != null) {
-            this.chunkGenTask.cancel();
-        }
-        this.chunkGenLabel = label;
-        this.chunkGenTotal = this.chunkQueue.size();
-        this.chunkGenProcessed = 0;
-        if (this.config.chunkGenLog) {
-            getLogger().info("Chunk pregen start: " + label + " total=" + this.chunkGenTotal);
-        }
-        this.chunkGenTask = getServer().getScheduler().runTaskTimer(this, () -> {
-            final int perTick = Math.max(1, this.config.chunkGenPerTick);
-            for (int i = 0; i < perTick; i++) {
-                final ChunkRequest next = this.chunkQueue.pollFirst();
-                if (next == null) {
-                    finishChunkGeneration(onComplete);
-                    return;
-                }
-                next.world.getChunkAt(next.chunkX, next.chunkZ);
-                this.chunkGenProcessed++;
-                if (this.config.chunkGenLog && shouldLogChunk()) {
-                    getLogger().info("Chunk pregen " + this.chunkGenLabel + ": "
-                        + next.world.getName() + " " + next.chunkX + "," + next.chunkZ
-                        + " (" + this.chunkGenProcessed + "/" + this.chunkGenTotal + ")");
-                }
-            }
-            if (this.chunkQueue.isEmpty()) {
-                finishChunkGeneration(onComplete);
-            }
-        }, 1L, 1L);
-    }
-
-    private boolean shouldLogChunk() {
-        final int interval = Math.max(1, this.config.chunkGenLogInterval);
-        return this.chunkGenProcessed % interval == 0 || this.chunkGenProcessed == this.chunkGenTotal;
-    }
-
-    private void finishChunkGeneration(final Runnable onComplete) {
-        if (this.chunkGenTask != null) {
-            this.chunkGenTask.cancel();
-            this.chunkGenTask = null;
-        }
-        if (this.config.chunkGenLog) {
-            getLogger().info("Chunk pregen done: " + this.chunkGenLabel + " total=" + this.chunkGenTotal);
-        }
-        onComplete.run();
-    }
-
-    private void prepareSingleworldChunks() {
-        resetChunkQueue();
-        final Location spawn = this.world.getSpawnLocation();
-        for (int i = 0; i < this.config.cells; i++) {
-            final int offsetX = (i % this.config.gridWidth) * this.config.cellSpacing;
-            final int offsetZ = (i / this.config.gridWidth) * this.config.cellSpacing;
-            final int originX = spawn.getBlockX() + offsetX;
-            final int originZ = spawn.getBlockZ() + offsetZ;
-            enqueueChunks(
-                this.world,
-                originX,
-                originX + this.config.cellSize,
-                originZ,
-                originZ + this.config.cellSize
-            );
-        }
-    }
-
-    private void finishSingleworldSetup() {
+    private void prepareSingleworld() {
         setupCells();
         this.cellsReady = true;
         applySingleworldToOnlinePlayers();
     }
 
     private void prepareMultiworld(final List<World> worlds) {
-        resetChunkQueue();
         this.pendingSlots.clear();
         this.slots.clear();
         this.slotByPlayer.clear();
         this.nextSlotIndex = 0;
         this.villagesPlaced = false;
+        this.playersDistributed = false;
+        this.distributionStarted = false;
         this.villageSetupStarted = false;
         this.nextVillageIndex = 0;
         this.villagerBootstrapIndex = 0;
+        this.teleportTotal = 0;
+        this.teleportProcessed = 0;
         final int playersPerWorld = this.config.playersPerWorld;
         final int gridWidth = Math.max(1, (int) Math.ceil(Math.sqrt(playersPerWorld)));
-        final int preloadRadius = Math.max(
-            16,
-            Math.max(this.config.villagerSpawnRadius, this.config.villagerSyncRadius) + 16
-        );
         for (int i = 0; i < playersPerWorld; i++) {
             final int col = i % gridWidth;
             final int row = i / gridWidth;
@@ -319,8 +230,6 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
                 final int villageZ = baseZ + this.config.villageOffset;
                 final long seed = this.config.layoutSeed + (worldIndex * 1000L) + i;
                 this.pendingSlots.add(new PendingSlot(target, baseX, baseZ, villageX, villageZ, seed));
-                enqueueChunksAround(target, baseX, baseZ, preloadRadius);
-                enqueueChunksAround(target, villageX, villageZ, preloadRadius);
             }
         }
     }
@@ -328,15 +237,14 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
     private void finishMultiworldSetup() {
         this.slots.clear();
         for (final PendingSlot pending : this.pendingSlots) {
-            final int playerY = pending.world.getHighestBlockYAt(pending.baseX, pending.baseZ) + 1;
-            final Location playerSpot = new Location(pending.world, pending.baseX + 0.5, playerY, pending.baseZ + 0.5);
-            final int villageY = pending.world.getHighestBlockYAt(pending.villageX, pending.villageZ) + 1;
-            final Location villageSpot = new Location(pending.world, pending.villageX + 0.5, villageY, pending.villageZ + 0.5);
             this.slots.add(new PlayerSlot(
                 pending.world,
-                playerSpot,
-                villageSpot,
+                pending.baseX,
+                pending.baseZ,
+                pending.villageX,
+                pending.villageZ,
                 this.config.villagerSpawnRadius,
+                this.config.hostileSpawnRadius,
                 pending.seed
             ));
         }
@@ -346,16 +254,11 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
             this.multiworldInitTask.cancel();
             this.multiworldInitTask = null;
         }
-        if (this.config.placeVillages) {
-            scheduleVillageSetup();
-        } else {
-            this.villagesPlaced = true;
-            markMultiworldReadyForPlayers();
-        }
+        markMultiworldReadyForPlayers();
     }
 
     private void tryInitMultiworld() {
-        if (this.multiworldReady || this.chunkGenTask != null) {
+        if (this.multiworldReady) {
             return;
         }
         final List<World> worlds = new ArrayList<>();
@@ -370,14 +273,14 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
             configureWorld(target);
         }
         prepareMultiworld(worlds);
-        startChunkGeneration("multiworld-spawn", this::finishMultiworldSetup);
+        finishMultiworldSetup();
     }
 
     private void applyMultiworldToOnlinePlayers() {
         for (final Player player : Bukkit.getOnlinePlayers()) {
             handleMultiworldJoin(player);
         }
-        maybeStartRun();
+        maybeStartDistribution();
     }
 
     private void applySingleworldToOnlinePlayers() {
@@ -390,7 +293,7 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
     private void markMultiworldReadyForPlayers() {
         writeMultiworldMarker();
         applyMultiworldToOnlinePlayers();
-        getLogger().info("Multiworld bench ready; waiting for players to join.");
+        getLogger().info("Multiworld ready; waiting for players to join.");
     }
 
     private void writeMultiworldMarker() {
@@ -419,7 +322,12 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
         slot = this.slots.get(this.nextSlotIndex % this.slots.size());
         this.nextSlotIndex++;
         this.slotByPlayer.put(player.getUniqueId(), slot);
+        slot.assignPlayer(player.getUniqueId());
         return slot;
+    }
+
+    private int expectedPlayers() {
+        return this.config.playersPerWorld * Math.max(1, this.config.worldNames.size());
     }
 
     private void maybeStartRun() {
@@ -430,8 +338,10 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
             if (!this.multiworldReady) {
                 return;
             }
-            final int expected = this.config.playersPerWorld * Math.max(1, this.config.worldNames.size());
-            if (this.slotByPlayer.size() < expected) {
+            if (this.slotByPlayer.size() < expectedPlayers()) {
+                return;
+            }
+            if (!this.playersDistributed) {
                 return;
             }
             if (this.config.placeVillages && !this.villagesPlaced) {
@@ -449,72 +359,162 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
         }
     }
 
+    private void maybeStartDistribution() {
+        if (!this.config.multiworld || !this.multiworldReady) {
+            return;
+        }
+        if (this.distributionStarted) {
+            return;
+        }
+        if (this.slotByPlayer.size() < expectedPlayers()) {
+            return;
+        }
+        this.distributionStarted = true;
+        this.teleportQueue.clear();
+        for (final PlayerSlot slot : this.slots) {
+            if (slot.getAssignedPlayer() != null) {
+                this.teleportQueue.addLast(slot);
+            }
+        }
+        if (this.teleportQueue.isEmpty()) {
+            return;
+        }
+        this.teleportTotal = this.teleportQueue.size();
+        this.teleportProcessed = 0;
+        startPlayerDistribution();
+    }
+
+    private void startPlayerDistribution() {
+        final long delay = Math.max(1L, this.config.teleportDelayTicks);
+        getLogger().info("All bench players joined; distributing players every " + delay + " ticks ("
+            + this.teleportTotal + " total).");
+        this.teleportTask = getServer().getScheduler().runTaskTimer(this, this::teleportNextPlayer, 1L, delay);
+    }
+
+    private void teleportNextPlayer() {
+        final PlayerSlot slot = this.teleportQueue.pollFirst();
+        if (slot == null) {
+            finishPlayerDistribution();
+            return;
+        }
+        final Player player = resolveAssignedPlayer(slot);
+        if (player == null || !player.isOnline()) {
+            getLogger().warning("Missing bench player for a slot; skipping teleport.");
+        } else if (this.config.teleportOnJoin) {
+            loadPlayerAreaChunks(slot.world, slot.playerBlockX(), slot.playerBlockZ());
+            final Location destination = slot.playerSpot();
+            player.teleport(destination);
+            preparePlayer(player);
+            this.teleportProcessed++;
+            getLogger().info("Teleported " + player.getName() + " to "
+                + destination.getWorld().getName() + " "
+                + destination.getBlockX() + "," + destination.getBlockZ()
+                + " (" + this.teleportProcessed + "/" + this.teleportTotal + ")");
+        }
+        if (this.teleportQueue.isEmpty()) {
+            finishPlayerDistribution();
+        }
+    }
+
+    private void finishPlayerDistribution() {
+        if (this.teleportTask != null) {
+            this.teleportTask.cancel();
+            this.teleportTask = null;
+        }
+        if (this.playersDistributed) {
+            return;
+        }
+        this.playersDistributed = true;
+        getLogger().info("All bench players distributed.");
+        scheduleVillageSetup();
+    }
+
+    private Player resolveAssignedPlayer(final PlayerSlot slot) {
+        final UUID playerId = slot.getAssignedPlayer();
+        if (playerId == null) {
+            return null;
+        }
+        return Bukkit.getPlayer(playerId);
+    }
+
     private void scheduleVillageSetup() {
+        if (!this.config.placeVillages || !this.multiworldReady || !this.playersDistributed) {
+            return;
+        }
         if (this.villageSetupStarted) {
             return;
         }
         this.villageSetupStarted = true;
         final long delay = Math.max(0L, this.config.villagePlaceDelayTicks);
         if (delay > 0L) {
+            getLogger().info("Players distributed; starting village placement in " + delay + " ticks.");
             getServer().getScheduler().runTaskLater(this, this::startVillageSetup, delay);
         } else {
+            getLogger().info("Players distributed; starting village placement.");
             startVillageSetup();
         }
     }
 
     private void startVillageSetup() {
+        if (this.villagePlaceTask != null) {
+            this.villagePlaceTask.cancel();
+        }
         this.nextVillageIndex = 0;
-        queueNextVillage();
+        this.villagePlaceTask = new BukkitRunnable() {
+            @Override
+            public void run() {
+                if (nextVillageIndex >= slots.size()) {
+                    cancel();
+                    villagePlaceTask = null;
+                    scheduleVillagerBootstrap();
+                    return;
+                }
+                final PlayerSlot slot = slots.get(nextVillageIndex);
+                placeVillage(slot);
+                nextVillageIndex++;
+            }
+        }.runTaskTimer(this, 1L, 1L);
     }
 
-    private void queueNextVillage() {
-        if (this.nextVillageIndex >= this.slots.size()) {
+    private void scheduleVillagerBootstrap() {
+        final long delay = Math.max(0L, this.config.postVillageDelayTicks);
+        if (delay > 0L) {
+            getLogger().info("Villages placed; starting entity spawn in " + delay + " ticks.");
+            getServer().getScheduler().runTaskLater(this, this::startVillagerBootstrap, delay);
+        } else {
+            getLogger().info("Villages placed; starting entity spawn.");
             startVillagerBootstrap();
-            return;
         }
-        final PlayerSlot slot = this.slots.get(this.nextVillageIndex);
-        resetChunkQueue();
-        final int preloadRadius = Math.max(
-            this.config.villagePreloadRadius,
-            Math.max(this.config.villagerSpawnRadius, this.config.villagerSyncRadius)
-        );
-        final int centerX = slot.villageSpot.getBlockX();
-        final int centerZ = slot.villageSpot.getBlockZ();
-        if (this.config.chunkGenLog) {
-            getLogger().info("Queueing village pregen at " + slot.world.getName()
-                + " center=" + centerX + "," + centerZ + " radius=" + preloadRadius);
-        }
-        enqueueChunksAround(slot.world, centerX, centerZ, preloadRadius);
-        startChunkGeneration("village-" + (this.nextVillageIndex + 1) + "/" + this.slots.size(), () -> {
-            placeVillage(slot);
-            this.nextVillageIndex++;
-            queueNextVillage();
-        });
     }
 
     private void startVillagerBootstrap() {
         this.villagerBootstrapIndex = 0;
-        getServer().getScheduler().runTaskTimer(this, task -> {
-            if (this.villagerBootstrapIndex >= this.slots.size()) {
-                task.cancel();
-                this.villagesPlaced = true;
-                markMultiworldReadyForPlayers();
-                maybeStartRun();
-                return;
+        new BukkitRunnable() {
+            @Override
+            public void run() {
+                if (villagerBootstrapIndex >= slots.size()) {
+                    cancel();
+                    villagesPlaced = true;
+                    getLogger().info("Villages and entities ready; benchmarking can begin.");
+                    maybeStartRun();
+                    return;
+                }
+                final PlayerSlot slot = slots.get(villagerBootstrapIndex);
+                ensureVillagers(slot);
+                ensureHostiles(slot);
+                villagerBootstrapIndex++;
             }
-            final PlayerSlot slot = this.slots.get(this.villagerBootstrapIndex);
-            ensureVillagers(slot);
-            this.villagerBootstrapIndex++;
-        }, 1L, 1L);
+        }.runTaskTimer(this, 1L, 1L);
     }
 
     private void placeVillage(final PlayerSlot slot) {
         final World target = slot.world;
-        final Location location = slot.villageSpot;
-        final int blockX = location.getBlockX();
-        final int blockY = location.getBlockY();
-        final int blockZ = location.getBlockZ();
-        target.getChunkAt(blockX >> 4, blockZ >> 4);
+        final int blockX = slot.villageBlockX();
+        final int blockZ = slot.villageBlockZ();
+        loadPlayerAreaChunks(target, blockX, blockZ);
+        final int blockY = target.getHighestBlockYAt(blockX, blockZ) + 1;
+        getLogger().info("Placing village " + (this.nextVillageIndex + 1) + "/" + this.slots.size()
+            + " at " + target.getName() + " " + blockX + "," + blockZ);
         final String dimensionKey = target.getKey().toString();
         final String command = "execute in " + dimensionKey + " run place structure minecraft:village_plains "
             + blockX + " " + blockY + " " + blockZ;
@@ -560,7 +560,7 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
     private void syncNearbyVillagers(final PlayerSlot slot) {
         final int radius = this.config.villagerSyncRadius;
         for (final Entity entity : slot.world.getNearbyEntities(
-            slot.villageSpot,
+            slot.villageSpot(),
             radius,
             radius,
             radius,
@@ -571,6 +571,27 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
                 slot.villagers.add(villager.getUniqueId());
             }
             applyResistance(villager, this.config.invulnerableVillagers);
+        }
+    }
+
+    private void ensureHostiles(final PlayerSlot slot) {
+        if (this.config.hostilesPerPlayer <= 0) {
+            return;
+        }
+        slot.hostiles.removeIf(id -> !isAlive(slot.world, id));
+        final int missing = this.config.hostilesPerPlayer - slot.hostiles.size();
+        if (missing <= 0) {
+            return;
+        }
+        final ItemStack helmet = new ItemStack(Material.IRON_HELMET);
+        for (int i = 0; i < missing; i++) {
+            final Location spawn = slot.randomHostileSpawn();
+            final LivingEntity entity = (LivingEntity) slot.world.spawnEntity(spawn, EntityType.ZOMBIE);
+            entity.setRemoveWhenFarAway(false);
+            entity.setPersistent(true);
+            entity.getEquipment().setHelmet(helmet);
+            entity.getEquipment().setHelmetDropChance(0.0f);
+            slot.hostiles.add(entity.getUniqueId());
         }
     }
 
@@ -629,6 +650,7 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
             if (this.tickCounter % this.config.villagerMaintenanceTicks == 0L) {
                 for (final PlayerSlot slot : this.slots) {
                     ensureVillagers(slot);
+                    ensureHostiles(slot);
                 }
             }
             final long runTicks = this.tickCounter - this.benchStartTick;
@@ -721,7 +743,16 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
 
     private int countActiveHostiles() {
         if (this.config.multiworld) {
-            return 0;
+            int count = 0;
+            for (final PlayerSlot slot : this.slots) {
+                for (final UUID id : slot.hostiles) {
+                    final Entity entity = slot.world.getEntity(id);
+                    if (entity instanceof LivingEntity living && living.isValid()) {
+                        count++;
+                    }
+                }
+            }
+            return count;
         }
         int count = 0;
         for (final BenchCell cell : this.cells) {
@@ -905,18 +936,8 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
     private void recordSample() {
         final double mspt = Bukkit.getServer().getAverageTickTime();
         final double tps = Bukkit.getServer().getTPS()[0];
-        int villagers = 0;
-        int hostiles = 0;
-        if (this.config.multiworld) {
-            for (final PlayerSlot slot : this.slots) {
-                villagers += slot.villagers.size();
-            }
-        } else {
-            for (final BenchCell cell : this.cells) {
-                villagers += cell.villagers.size();
-                hostiles += cell.hostiles.size();
-            }
-        }
+        final int villagers = countActiveVillagers();
+        final int hostiles = countActiveHostiles();
         this.samples.add(new Sample(this.tickCounter, this.dayPhase, mspt, tps, villagers, hostiles));
     }
 
@@ -1028,18 +1049,6 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
         }
     }
 
-    private static final class ChunkRequest {
-        private final World world;
-        private final int chunkX;
-        private final int chunkZ;
-
-        private ChunkRequest(final World world, final int chunkX, final int chunkZ) {
-            this.world = world;
-            this.chunkX = chunkX;
-            this.chunkZ = chunkZ;
-        }
-    }
-
     private static final class PendingSlot {
         private final World world;
         private final int baseX;
@@ -1095,33 +1104,94 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
 
     private static final class PlayerSlot {
         private final World world;
-        private final Location playerSpot;
-        private final Location villageSpot;
+        private final int baseX;
+        private final int baseZ;
+        private final int villageX;
+        private final int villageZ;
         private final int villagerSpawnRadius;
+        private final int hostileSpawnRadius;
         private final List<UUID> villagers = new ArrayList<>();
+        private final List<UUID> hostiles = new ArrayList<>();
         private final Random random;
+        private final Random hostileRandom;
+        private UUID assignedPlayer;
 
         private PlayerSlot(
             final World world,
-            final Location playerSpot,
-            final Location villageSpot,
+            final int baseX,
+            final int baseZ,
+            final int villageX,
+            final int villageZ,
             final int villagerSpawnRadius,
+            final int hostileSpawnRadius,
             final long seed
         ) {
             this.world = world;
-            this.playerSpot = playerSpot;
-            this.villageSpot = villageSpot;
+            this.baseX = baseX;
+            this.baseZ = baseZ;
+            this.villageX = villageX;
+            this.villageZ = villageZ;
             this.villagerSpawnRadius = villagerSpawnRadius;
+            this.hostileSpawnRadius = hostileSpawnRadius;
             this.random = new Random(seed);
+            this.hostileRandom = new Random(seed + 17L);
+        }
+
+        private void assignPlayer(final UUID playerId) {
+            this.assignedPlayer = playerId;
+        }
+
+        private void clearAssignedPlayer(final UUID playerId) {
+            if (Objects.equals(this.assignedPlayer, playerId)) {
+                this.assignedPlayer = null;
+            }
+        }
+
+        private UUID getAssignedPlayer() {
+            return this.assignedPlayer;
+        }
+
+        private int playerBlockX() {
+            return this.baseX;
+        }
+
+        private int playerBlockZ() {
+            return this.baseZ;
+        }
+
+        private int villageBlockX() {
+            return this.villageX;
+        }
+
+        private int villageBlockZ() {
+            return this.villageZ;
+        }
+
+        private Location playerSpot() {
+            final int y = this.world.getHighestBlockYAt(this.baseX, this.baseZ) + 1;
+            return new Location(this.world, this.baseX + 0.5, y, this.baseZ + 0.5);
+        }
+
+        private Location villageSpot() {
+            final int y = this.world.getHighestBlockYAt(this.villageX, this.villageZ) + 1;
+            return new Location(this.world, this.villageX + 0.5, y, this.villageZ + 0.5);
         }
 
         private Location randomVillagerSpawn() {
             final double angle = this.random.nextDouble() * Math.PI * 2.0;
             final double radius = this.random.nextDouble() * this.villagerSpawnRadius;
-            final int baseX = this.villageSpot.getBlockX();
-            final int baseZ = this.villageSpot.getBlockZ();
-            final int x = baseX + (int) Math.round(Math.cos(angle) * radius);
-            final int z = baseZ + (int) Math.round(Math.sin(angle) * radius);
+            final int x = this.villageX + (int) Math.round(Math.cos(angle) * radius);
+            final int z = this.villageZ + (int) Math.round(Math.sin(angle) * radius);
+            this.world.getChunkAt(x >> 4, z >> 4);
+            final int y = this.world.getHighestBlockYAt(x, z) + 1;
+            return new Location(this.world, x + 0.5, y, z + 0.5);
+        }
+
+        private Location randomHostileSpawn() {
+            final double angle = this.hostileRandom.nextDouble() * Math.PI * 2.0;
+            final double radius = this.hostileRandom.nextDouble() * this.hostileSpawnRadius;
+            final int x = this.villageX + (int) Math.round(Math.cos(angle) * radius);
+            final int z = this.villageZ + (int) Math.round(Math.sin(angle) * radius);
             this.world.getChunkAt(x >> 4, z >> 4);
             final int y = this.world.getHighestBlockYAt(x, z) + 1;
             return new Location(this.world, x + 0.5, y, z + 0.5);
@@ -1235,6 +1305,8 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
         private final int playerSpacing;
         private final int villagersPerPlayer;
         private final int villagerSpawnRadius;
+        private final int hostilesPerPlayer;
+        private final int hostileSpawnRadius;
         private final boolean placeVillages;
         private final int villageOffset;
         private final int effectAmplifier;
@@ -1242,14 +1314,11 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
         private final long effectRefreshTicks;
         private final long villagerMaintenanceTicks;
         private final long villagePlaceDelayTicks;
+        private final long postVillageDelayTicks;
         private final boolean invulnerablePlayers;
         private final boolean invulnerableVillagers;
         private final boolean scanNearbyVillagers;
         private final int villagerSyncRadius;
-        private final int villagePreloadRadius;
-        private final int chunkGenPerTick;
-        private final boolean chunkGenLog;
-        private final int chunkGenLogInterval;
         private final long layoutSeed;
         private final long warmupTicks;
         private final long sampleTicks;
@@ -1259,6 +1328,7 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
         private final long hostileRetargetTicks;
         private final long entityMaintenanceTicks;
         private final boolean teleportOnJoin;
+        private final long teleportDelayTicks;
 
         private BenchConfig(
             final String worldName,
@@ -1273,6 +1343,8 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
             final int playerSpacing,
             final int villagersPerPlayer,
             final int villagerSpawnRadius,
+            final int hostilesPerPlayer,
+            final int hostileSpawnRadius,
             final boolean placeVillages,
             final int villageOffset,
             final int effectAmplifier,
@@ -1280,14 +1352,11 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
             final long effectRefreshTicks,
             final long villagerMaintenanceTicks,
             final long villagePlaceDelayTicks,
+            final long postVillageDelayTicks,
             final boolean invulnerablePlayers,
             final boolean invulnerableVillagers,
             final boolean scanNearbyVillagers,
             final int villagerSyncRadius,
-            final int villagePreloadRadius,
-            final int chunkGenPerTick,
-            final boolean chunkGenLog,
-            final int chunkGenLogInterval,
             final long layoutSeed,
             final long warmupTicks,
             final long sampleTicks,
@@ -1296,7 +1365,8 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
             final long jobSiteRotationTicks,
             final long hostileRetargetTicks,
             final long entityMaintenanceTicks,
-            final boolean teleportOnJoin
+            final boolean teleportOnJoin,
+            final long teleportDelayTicks
         ) {
             this.worldName = Objects.requireNonNull(worldName, "worldName");
             this.multiworld = multiworld;
@@ -1311,21 +1381,20 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
             this.playerSpacing = Math.max(32, playerSpacing);
             this.villagersPerPlayer = Math.max(1, villagersPerPlayer);
             this.villagerSpawnRadius = Math.max(4, villagerSpawnRadius);
+            this.hostilesPerPlayer = Math.max(0, hostilesPerPlayer);
+            this.hostileSpawnRadius = Math.max(4, hostileSpawnRadius);
             this.placeVillages = placeVillages;
-            this.villageOffset = Math.max(8, villageOffset);
+            this.villageOffset = Math.max(0, villageOffset);
             this.effectAmplifier = Math.max(0, effectAmplifier);
             this.effectDurationTicks = Math.max(200, effectDurationTicks);
             this.effectRefreshTicks = Math.max(20L, effectRefreshTicks);
             this.villagerMaintenanceTicks = Math.max(20L, villagerMaintenanceTicks);
             this.villagePlaceDelayTicks = Math.max(0L, villagePlaceDelayTicks);
+            this.postVillageDelayTicks = Math.max(0L, postVillageDelayTicks);
             this.invulnerablePlayers = invulnerablePlayers;
             this.invulnerableVillagers = invulnerableVillagers;
             this.scanNearbyVillagers = scanNearbyVillagers;
             this.villagerSyncRadius = Math.max(this.villagerSpawnRadius, villagerSyncRadius);
-            this.villagePreloadRadius = Math.max(16, villagePreloadRadius);
-            this.chunkGenPerTick = Math.max(1, chunkGenPerTick);
-            this.chunkGenLog = chunkGenLog;
-            this.chunkGenLogInterval = Math.max(1, chunkGenLogInterval);
             this.layoutSeed = layoutSeed;
             this.warmupTicks = Math.max(0L, warmupTicks);
             this.sampleTicks = Math.max(0L, sampleTicks);
@@ -1335,6 +1404,7 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
             this.hostileRetargetTicks = Math.max(1L, hostileRetargetTicks);
             this.entityMaintenanceTicks = Math.max(1L, entityMaintenanceTicks);
             this.teleportOnJoin = teleportOnJoin;
+            this.teleportDelayTicks = Math.max(1L, teleportDelayTicks);
         }
 
         private static BenchConfig from(final FileConfiguration config) {
@@ -1345,6 +1415,7 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
                 worldNames = List.of(config.getString("world", "world"));
             }
             final int villagerSpawnRadius = config.getInt("villager-spawn-radius", 12);
+            final int hostileSpawnRadius = config.getInt("hostile-spawn-radius", villagerSpawnRadius);
             return new BenchConfig(
                 config.getString("world", "world"),
                 multiworld,
@@ -1358,21 +1429,20 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
                 config.getInt("player-spacing", 128),
                 config.getInt("villagers-per-player", 20),
                 villagerSpawnRadius,
+                config.getInt("hostiles-per-player", 20),
+                hostileSpawnRadius,
                 config.getBoolean("place-villages", true),
-                config.getInt("village-offset", 24),
+                config.getInt("village-offset", 0),
                 config.getInt("effect-amplifier", 4),
                 config.getInt("effect-duration-ticks", 24000),
                 config.getLong("effect-refresh-ticks", 20L),
                 config.getLong("villager-maintenance-ticks", 40L),
                 config.getLong("village-place-delay-ticks", 200L),
+                config.getLong("post-village-delay-ticks", 200L),
                 config.getBoolean("invulnerable-players", true),
                 config.getBoolean("invulnerable-villagers", true),
                 config.getBoolean("scan-nearby-villagers", true),
                 config.getInt("villager-sync-radius", villagerSpawnRadius * 2),
-                config.getInt("village-preload-radius", 96),
-                config.getInt("chunk-gen-per-tick", 1),
-                config.getBoolean("chunk-gen-log", false),
-                config.getInt("chunk-gen-log-interval", 1),
                 config.getLong("layout-seed", 424242L),
                 config.getLong("warmup-ticks", 2400L),
                 config.getLong("sample-ticks", 6000L),
@@ -1381,7 +1451,8 @@ public final class PewpewBenchPlugin extends JavaPlugin implements Listener {
                 config.getLong("job-site-rotation-ticks", 20L),
                 config.getLong("hostile-retarget-ticks", 20L),
                 config.getLong("entity-maintenance-ticks", 100L),
-                config.getBoolean("teleport-on-join", true)
+                config.getBoolean("teleport-on-join", true),
+                config.getLong("teleport-delay-ticks", 20L)
             );
         }
     }
