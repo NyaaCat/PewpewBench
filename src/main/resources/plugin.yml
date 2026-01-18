@@ -1,0 +1,5 @@
+name: PewpewBench
+version: 1.0.0
+main: io.papermc.paper.pewpew.bench.PewpewBenchPlugin
+api-version: "1.21"
+load: POSTWORLD
