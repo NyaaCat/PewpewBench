@@ -3,6 +3,8 @@
 Minimal benchmark plugin used by the Pewpew harness. It builds repeatable
 workloads (villagers, hostiles, villages) and records MSPT/TPS samples.
 
+**!!!DO NOT USE IN PRODUCTION SERVER!!!**
+
 ## Build
 ```
 ./gradlew jar -PpewpewApiVersion=1.21.8-R0.1-SNAPSHOT
